@@ -5,7 +5,7 @@
 
 from langchain.tools import tool
 import httpx #its alternative for both Request and aiohttps
-from urllib.parse import urlparse
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from tavily import TavilyClient
@@ -13,8 +13,10 @@ import os
 from dotenv import load_dotenv
 from rich import print
 import pandas as pd
+from guardrails import GuardrailError, check_url
 MAX_CHARS = 3000 
 SEARCH_RESULTS=5
+MAX_REDIRECTS = 3
 load_dotenv()
 
 tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
@@ -83,18 +85,29 @@ def web_search(query: str) -> str:
 @tool # we dont need this much big code, we can reduce code for understanding. it's ai given code
 def scrape_url(url: str) -> str:
     """Fetch a web page and return its readable text content. Use after web_search to read a promising URL in full."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return f"Error: unsupported URL scheme '{parsed.scheme}'. Only http/https allowed."
+    try:
+        check_url(url)
+    except GuardrailError as e:
+        return f"Blocked: {e}"
 
     try:
-        resp = httpx.get(
-            url,
-            timeout=15.0,
-            follow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; ResearchBot/1.0)"}, #this make feel like real user reading web. otherwise website blocks the page. 
-        )
+        # redirects are followed manually so each hop can be re-checked by the guardrail
+        for _ in range(MAX_REDIRECTS + 1):
+            resp = httpx.get(
+                url,
+                timeout=15.0,
+                follow_redirects=False,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; ResearchBot/1.0)"}, #this make feel like real user reading web. otherwise website blocks the page. 
+            )
+            if not resp.is_redirect:
+                break
+            url = urljoin(url, resp.headers["location"])
+            check_url(url)
+        else:
+            return "Error: too many redirects."
         resp.raise_for_status()
+    except GuardrailError as e:
+        return f"Blocked after redirect: {e}"
     except httpx.HTTPStatusError as e:
         return f"Error: {url} returned HTTP {e.response.status_code}"
     except httpx.RequestError as e:

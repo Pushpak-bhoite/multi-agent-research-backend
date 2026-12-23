@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from guardrails import GuardrailError
 from pipeline import run_research_pipeline
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -32,10 +33,12 @@ def health():
 def research(req: ResearchRequest):
     try:
         return run_research_pipeline(req.topic)
-    except Exception as exc:
-        # without this the UI only sees a bare 500 for things like Gemini quota errors
+    except GuardrailError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        # provider errors can embed keys or request URLs, so only the log gets the details
         logger.exception("Research pipeline failed for topic %r", req.topic)
-        raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise HTTPException(status_code=502, detail="Research pipeline failed. Please try again.")
 
 
 

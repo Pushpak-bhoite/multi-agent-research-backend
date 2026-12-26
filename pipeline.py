@@ -68,7 +68,7 @@ def search_node(state: ResearchState, config: RunnableConfig):
         config=config                
     )
 
-    # print(" ================ search_result ===============>", search_result)
+    print(" ================ search_result ===============>")
 
     # scan every message: the tool output holds the URLs, the LLM summary often drops them
     joined = "\n".join(
@@ -105,7 +105,7 @@ def reader_node(state: ResearchState, config: RunnableConfig):
         }, 
         config=config # It's Langfuse config
     ) 
-    # print("================ reader_result ===============>", reader_result)    
+    print("================ reader_result ===============>")    
     return {
         "scraped_content": _text(
             reader_result["messages"][-1]
@@ -131,7 +131,7 @@ def writer_node(state: ResearchState, config: RunnableConfig):
         config=config # It's Langfuse config    
     )
 
-    # print("================ report ==============>", report)
+    print("================ Writer ==============>")
     return {
         "report": report
     }
@@ -144,7 +144,7 @@ def critic_node(state: ResearchState, config:RunnableConfig):
         config=config # It's Langfuse config    
     )
 
-    # print("================ critic (feedback) ================", feedback)
+    print("================ critic (feedback) ================")
     match = re.search(r"Score:\s*(\d+)", feedback)
     return {
         "feedback": feedback,
@@ -154,7 +154,7 @@ def critic_node(state: ResearchState, config:RunnableConfig):
 
 def route_after_critic(state: ResearchState):
     # Cap retries to avoid infinite loops / runaway LLM cost
-    if state["score"] < 8 and state["attempts"] < 1:
+    if state["score"] < 6 and state["attempts"] < 1:
         return "writer"
     return "human_review"
 
@@ -211,6 +211,8 @@ def _config(thread_id: str) -> RunnableConfig:
 def _invoke(graph_input, thread_id: str) -> dict:
     trace_id = langfuse.get_current_trace_id()
     try:
+        print("graph_input--->", graph_input)
+        print("processing...")
         result = app.invoke(graph_input, config=_config(thread_id))
     except Exception as exc:
         # appears in logger.exception's traceback so the log line can be matched to its trace

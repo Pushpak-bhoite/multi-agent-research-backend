@@ -5,13 +5,13 @@
 
 
 
-from concurrent.futures import thread
 from typing import TypedDict
 import re
 from uuid import uuid4
 from rich import print
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import interrupt, Command
 from langfuse import observe
 from Langfuse.langfuse_setup import langfuse, langfuse_config
 from langchain_core.runnables import RunnableConfig
@@ -35,6 +35,8 @@ class ResearchState(TypedDict):
     feedback: str
     score: int
     attempts: int
+    human_feedback: str
+    approved: bool
 
 # matches the "Title: / URL:" blocks that web_search emits
 _SOURCE = re.compile(r"Title: (.+)\nURL: (\S+)")
@@ -56,15 +58,13 @@ def search_node(state: ResearchState, config: RunnableConfig):
 
     search_agent = build_search_agent()
     search_result = search_agent.invoke(
-        {
-        "messages": [
+        {"messages": [
             (
                 "user",
                 f"Find recent, reliable and detailed information about: "
                 f"{state['topic']}"
             )
-        ]
-        }, 
+        ]}, 
         config=config                
     )
 
@@ -118,7 +118,10 @@ def writer_node(state: ResearchState, config: RunnableConfig):
         f"{wrap_untrusted('search_results', state['search_results'])}\n"
         f"{wrap_untrusted('scraped_content', state['scraped_content'])}"
     )
-
+    
+    if state.get("human_feedback"):
+        research_combined += f"\n\nReviewer feedback to address in this revision:\n{state['human_feedback']}"
+ 
     # print("================ research_combined ============>", research_combined)
     report = writer_chain.invoke(
         {
@@ -151,10 +154,27 @@ def critic_node(state: ResearchState, config:RunnableConfig):
 
 def route_after_critic(state: ResearchState):
     # Cap retries to avoid infinite loops / runaway LLM cost
-    if state["score"] < 5 and state["attempts"] < 3:
+    if state["score"] < 8 and state["attempts"] < 1:
         return "writer"
-    return END
+    return "human_review"
 
+# only calls interrupt(): on resume the whole node re-runs, so no LLM work belongs here
+def human_review_node(state: ResearchState):
+    answer = interrupt({
+        "report": state["report"],
+        "score": state["score"],
+        "critic_feedback": state["feedback"],
+        "question": "Type 'approve' or write what should change",
+    })
+    if answer.strip().lower() == "approve":
+        return {"approved": True}
+    return {"approved": False, "human_feedback": answer}
+
+def route_after_human(state: ResearchState):
+    return END if state["approved"] else "writer"
+
+
+# ==============================================================================================
 # Create graph
 graph = StateGraph(ResearchState)
 
@@ -162,61 +182,79 @@ graph.add_node("search", search_node)
 graph.add_node("reader", reader_node)
 graph.add_node("writer", writer_node)
 graph.add_node("critic", critic_node)
+graph.add_node("human_review", human_review_node)
 
 # Define workflow
 graph.add_edge(START, "search")
 graph.add_edge("search", "reader")
 graph.add_edge("reader", "writer")
 graph.add_edge("writer", "critic")
-graph.add_conditional_edges("critic", route_after_critic, {"writer": "writer", END: END})
-# remove: graph.add_edge("critic", END)
-
+graph.add_conditional_edges("critic", route_after_critic,
+                            {"writer": "writer", "human_review": "human_review"})
+graph.add_conditional_edges("human_review", route_after_human,
+                            {"writer": "writer", END: END})
 # Compile
 app = graph.compile(checkpointer=InMemorySaver())
 
 
-@observe(name="research-pipeline")
-def run_research_pipeline(topic: str) -> dict:
-    trace_id = langfuse.get_current_trace_id()
-    thread_id = str(uuid4())
-    config = {
-            **langfuse_config(session_id=thread_id), #Langfuse config
-            "configurable": {"thread_id":thread_id} #checkpointing config
+class ThreadNotFoundError(Exception):
+    """Raised when a resume targets a thread that is not paused for review."""
+
+
+def _config(thread_id: str) -> RunnableConfig:
+    return {
+        **langfuse_config(session_id=thread_id),  # groups start + resumes into one Langfuse session
+        "configurable": {"thread_id": thread_id},  # For langgraphs Checkpointing 
     }
-    
+
+
+def _invoke(graph_input, thread_id: str) -> dict:
+    trace_id = langfuse.get_current_trace_id()
     try:
-        topic = check_topic(topic)
-        result = app.invoke({"topic": topic},config=config)
+        result = app.invoke(graph_input, config=_config(thread_id))
     except Exception as exc:
         # appears in logger.exception's traceback so the log line can be matched to its trace
         exc.add_note(f"langfuse_trace_id={trace_id}")
         raise
-    
-    snap = app.get_state(config)
-    print("snap->", snap)
-    print("Next node:", snap.next)                       # ('reader',)
-    print("Sources saved:", len(snap.values["sources"]))  # search output survived
-    
+
     # scraped_content is tens of thousands of chars, so it stays out of the response
     return {
-        "topic": topic,
-        "report": result["report"],
-        "feedback": result["feedback"],
+        "status": "needs_review" if "__interrupt__" in result else "done",
+        "thread_id": thread_id,
+        "topic": result["topic"],
+        "report": result.get("report", ""),
+        "feedback": result.get("feedback", ""),
+        "score": result.get("score"),
+        "attempts": result.get("attempts", 0),
         "sources": result.get("sources", []),
         "trace_id": trace_id,
     }
 
+
+@observe(name="research-start")
+def start_research(topic: str) -> dict:
+    return _invoke({"topic": check_topic(topic)}, str(uuid4()))
+
+
+@observe(name="research-resume")
+def resume_research(thread_id: str, answer: str) -> dict:
+    # without this, resuming an unknown thread_id would silently start an empty run
+    if "human_review" not in app.get_state(_config(thread_id)).next:
+        raise ThreadNotFoundError(f"No research run awaiting review for thread {thread_id}")
+    return _invoke(Command(resume=answer), thread_id)
+
+
 # This is for running pipeline manually (Local testing)
 if __name__ == "__main__":
-
-    topic = input("\nPlease enter a research topic: ")
-    print("processing....")
-    result = run_research_pipeline(topic)
-
-    # print("\nFINAL REPORT:\n")
-    # print(result["report"])
-
-    # print("\nCRITIC FEEDBACK:\n")
-    # print(result["feedback"])
-    
-    print("Trace ID --> ",result["trace_id"])
+    try:
+        result = start_research(input("\nPlease enter a research topic: "))
+        while result["status"] == "needs_review":
+            print("\nREPORT:\n", result["report"])
+            print("\nCRITIC SCORE:", result["score"])
+            answer = input("\nType 'approve' or describe what should change: ")
+            result = resume_research(result["thread_id"], answer)
+        print("\nFINAL REPORT:\n", result["report"])
+        print("\nTRACE ID:", result["trace_id"])
+    finally:
+        # runs even when the pipeline crashes, so the failed trace still reaches Langfuse
+        langfuse.flush()

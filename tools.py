@@ -47,10 +47,10 @@ def web_search(query: str) -> str:
     )
     
     # ============ Pandas (dataframe) Pipeline ==============
-    print("tavily results ==========>", results)
+    # print("tavily results ==========>", results)
     # Convert Tavily results into a DataFrame
     df = pd.DataFrame(results["results"])
-    print("df===========>\n", df)
+    # print("df===========>\n", df)
     # Remove duplicate URLs
     df = df.drop_duplicates(subset=["url"])
 
@@ -77,7 +77,7 @@ def web_search(query: str) -> str:
             f"URL: {row['url']}\n"
             f"Snippet: {str(row['content'])[:300]}"
         )
-    print("out=======>", out)
+    # print("out=======>", out)
     return "\n-----\n".join(out)
 
 # print(web_search.invoke(" Impact of ai on jobs in 2026 "))

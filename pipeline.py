@@ -30,6 +30,8 @@ class ResearchState(TypedDict):
     sources: list
     report: str
     feedback: str
+    score: int
+    attempts: int
 
 # matches the "Title: / URL:" blocks that web_search emits
 _SOURCE = re.compile(r"Title: (.+)\nURL: (\S+)")
@@ -38,7 +40,6 @@ def _text(message) -> str:
     content = message.content
 
     if isinstance(content, list):
-        print("------------_text() called ----------------")
         return "".join(
             part.get("text", "")
             for part in content
@@ -64,7 +65,7 @@ def search_node(state: ResearchState, config: RunnableConfig):
         config=config                
     )
 
-    print(" ================ search_result ===============>", search_result)
+    # print(" ================ search_result ===============>", search_result)
 
     # scan every message: the tool output holds the URLs, the LLM summary often drops them
     joined = "\n".join(
@@ -101,7 +102,7 @@ def reader_node(state: ResearchState, config: RunnableConfig):
         }, 
         config=config # It's Langfuse config
     ) 
-    print("================ reader_result ===============>", reader_result)    
+    # print("================ reader_result ===============>", reader_result)    
     return {
         "scraped_content": _text(
             reader_result["messages"][-1]
@@ -115,7 +116,7 @@ def writer_node(state: ResearchState, config: RunnableConfig):
         f"{wrap_untrusted('scraped_content', state['scraped_content'])}"
     )
 
-    print("================ research_combined ============>", research_combined)
+    # print("================ research_combined ============>", research_combined)
     report = writer_chain.invoke(
         {
         "topic": state["topic"],
@@ -124,7 +125,7 @@ def writer_node(state: ResearchState, config: RunnableConfig):
         config=config # It's Langfuse config    
     )
 
-    print("================ report ==============>", report)
+    # print("================ report ==============>", report)
     return {
         "report": report
     }
@@ -137,10 +138,19 @@ def critic_node(state: ResearchState, config:RunnableConfig):
         config=config # It's Langfuse config    
     )
 
-    print("================ critic (feedback) ================", feedback)
+    # print("================ critic (feedback) ================", feedback)
+    match = re.search(r"Score:\s*(\d+)", feedback)
     return {
-        "feedback": feedback
+        "feedback": feedback,
+        "score": int(match.group(1)) if match else 0,
+        "attempts": state.get("attempts", 0) + 1,
     }
+
+def route_after_critic(state: ResearchState):
+    # Cap retries to avoid infinite loops / runaway LLM cost
+    if state["score"] < 5 and state["attempts"] < 3:
+        return "writer"
+    return END
 
 # Create graph
 graph = StateGraph(ResearchState)
@@ -155,7 +165,8 @@ graph.add_edge(START, "search")
 graph.add_edge("search", "reader")
 graph.add_edge("reader", "writer")
 graph.add_edge("writer", "critic")
-graph.add_edge("critic", END)
+graph.add_conditional_edges("critic", route_after_critic, {"writer": "writer", END: END})
+# remove: graph.add_edge("critic", END)
 
 # Compile
 research_graph = graph.compile()
@@ -189,13 +200,13 @@ def run_research_pipeline(topic: str) -> dict:
 if __name__ == "__main__":
 
     topic = input("\nPlease enter a research topic: ")
-
-    result = research_graph.invoke({
-        "topic": topic
-    })
+    print("processing....")
+    result = run_research_pipeline(topic)
 
     print("\nFINAL REPORT:\n")
     print(result["report"])
 
     print("\nCRITIC FEEDBACK:\n")
     print(result["feedback"])
+    
+    print("Trace ID --> ",result["trace_id"])

@@ -5,10 +5,13 @@
 
 
 
+from concurrent.futures import thread
 from typing import TypedDict
 import re
+from uuid import uuid4
 from rich import print
 from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
 from langfuse import observe
 from Langfuse.langfuse_setup import langfuse, langfuse_config
 from langchain_core.runnables import RunnableConfig
@@ -121,7 +124,7 @@ def writer_node(state: ResearchState, config: RunnableConfig):
         {
         "topic": state["topic"],
         "research": research_combined
-        },
+        }, 
         config=config # It's Langfuse config    
     )
 
@@ -169,24 +172,31 @@ graph.add_conditional_edges("critic", route_after_critic, {"writer": "writer", E
 # remove: graph.add_edge("critic", END)
 
 # Compile
-research_graph = graph.compile()
+app = graph.compile(checkpointer=InMemorySaver())
 
 
 @observe(name="research-pipeline")
 def run_research_pipeline(topic: str) -> dict:
-    
     trace_id = langfuse.get_current_trace_id()
+    thread_id = str(uuid4())
+    config = {
+            **langfuse_config(session_id=thread_id), #Langfuse config
+            "configurable": {"thread_id":thread_id} #checkpointing config
+    }
+    
     try:
         topic = check_topic(topic)
-        result = research_graph.invoke(
-            {"topic": topic},
-            config=langfuse_config(), #Langfuse
-        )
+        result = app.invoke({"topic": topic},config=config)
     except Exception as exc:
         # appears in logger.exception's traceback so the log line can be matched to its trace
         exc.add_note(f"langfuse_trace_id={trace_id}")
         raise
-
+    
+    snap = app.get_state(config)
+    print("snap->", snap)
+    print("Next node:", snap.next)                       # ('reader',)
+    print("Sources saved:", len(snap.values["sources"]))  # search output survived
+    
     # scraped_content is tens of thousands of chars, so it stays out of the response
     return {
         "topic": topic,
@@ -203,10 +213,10 @@ if __name__ == "__main__":
     print("processing....")
     result = run_research_pipeline(topic)
 
-    print("\nFINAL REPORT:\n")
-    print(result["report"])
+    # print("\nFINAL REPORT:\n")
+    # print(result["report"])
 
-    print("\nCRITIC FEEDBACK:\n")
-    print(result["feedback"])
+    # print("\nCRITIC FEEDBACK:\n")
+    # print(result["feedback"])
     
     print("Trace ID --> ",result["trace_id"])

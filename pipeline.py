@@ -9,7 +9,9 @@ from typing import TypedDict
 import re
 from rich import print
 from langgraph.graph import StateGraph, START, END
-
+from langfuse import observe
+from Langfuse.langfuse_setup import langfuse, langfuse_config
+from langchain_core.runnables import RunnableConfig
 from agents import (
     build_reader_agent,
     build_search_agent,
@@ -17,6 +19,8 @@ from agents import (
     critic_chain
 )
 from guardrails import check_topic, wrap_untrusted
+
+
 
 class ResearchState(TypedDict):
     topic: str
@@ -44,11 +48,11 @@ def _text(message) -> str:
     return content
 
 
-def search_node(state: ResearchState):
+def search_node(state: ResearchState, config: RunnableConfig):
 
     search_agent = build_search_agent()
-
-    search_result = search_agent.invoke({
+    search_result = search_agent.invoke(
+        {
         "messages": [
             (
                 "user",
@@ -56,7 +60,9 @@ def search_node(state: ResearchState):
                 f"{state['topic']}"
             )
         ]
-    })
+        }, 
+        config=config                
+    )
 
     print(" ================ search_result ===============>", search_result)
 
@@ -76,11 +82,12 @@ def search_node(state: ResearchState):
         "sources": sources
     }
 
-def reader_node(state: ResearchState):
+def reader_node(state: ResearchState, config: RunnableConfig):
 
     reader_agent = build_reader_agent()
 
-    reader_result = reader_agent.invoke({
+    reader_result = reader_agent.invoke(
+        {
         "messages": [
             (
                 "user",
@@ -91,7 +98,9 @@ def reader_node(state: ResearchState):
                 f"{wrap_untrusted('search_results', state['search_results'][:800])}"
             )
         ]
-    })
+        }, 
+        config=config # It's Langfuse config
+    ) 
     print("================ reader_result ===============>", reader_result)    
     return {
         "scraped_content": _text(
@@ -99,7 +108,7 @@ def reader_node(state: ResearchState):
         )
     }
 
-def writer_node(state: ResearchState):
+def writer_node(state: ResearchState, config: RunnableConfig):
 
     research_combined = (
         f"{wrap_untrusted('search_results', state['search_results'])}\n"
@@ -107,20 +116,26 @@ def writer_node(state: ResearchState):
     )
 
     print("================ research_combined ============>", research_combined)
-    report = writer_chain.invoke({
+    report = writer_chain.invoke(
+        {
         "topic": state["topic"],
         "research": research_combined
-    })
+        },
+        config=config # It's Langfuse config    
+    )
 
     print("================ report ==============>", report)
     return {
         "report": report
     }
 
-def critic_node(state: ResearchState):
-    feedback = critic_chain.invoke({
+def critic_node(state: ResearchState, config:RunnableConfig):
+    feedback = critic_chain.invoke(
+        {
         "report": state["report"]
-    })
+        },
+        config=config # It's Langfuse config    
+    )
 
     print("================ critic (feedback) ================", feedback)
     return {
@@ -146,17 +161,31 @@ graph.add_edge("critic", END)
 research_graph = graph.compile()
 
 
+@observe(name="research-pipeline")
 def run_research_pipeline(topic: str) -> dict:
-    topic = check_topic(topic)
-    result = research_graph.invoke({"topic": topic})
+    
+    trace_id = langfuse.get_current_trace_id()
+    try:
+        topic = check_topic(topic)
+        result = research_graph.invoke(
+            {"topic": topic},
+            config=langfuse_config(), #Langfuse
+        )
+    except Exception as exc:
+        # appears in logger.exception's traceback so the log line can be matched to its trace
+        exc.add_note(f"langfuse_trace_id={trace_id}")
+        raise
+
     # scraped_content is tens of thousands of chars, so it stays out of the response
     return {
         "topic": topic,
         "report": result["report"],
         "feedback": result["feedback"],
         "sources": result.get("sources", []),
+        "trace_id": trace_id,
     }
 
+# This is for running pipeline manually (Local testing)
 if __name__ == "__main__":
 
     topic = input("\nPlease enter a research topic: ")

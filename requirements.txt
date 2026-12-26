@@ -70,6 +70,14 @@ python-dotenv==1.2.3
 rich==15.0.0
 
 
+# ==========================================
+# Observability / Tracing
+# ==========================================
+
+# LLM tracing (used by pipeline.py via @observe)
+langfuse==5.3.0
+
+
 # Data analysis and manipulation
 pandas==3.0.6
 
@@ -81,7 +89,10 @@ scikit-learn==1.9.1
 # ==========================================
 
 # MCP SDK + CLI tooling (mcp dev / mcp install)
-mcp[cli]==2.3.0
+mcp[cli]==1.30.0
+
+# LangChain <-> MCP tool bridge
+langchain-mcp-adapters==0.3.1
 
 
 # ==========================================
